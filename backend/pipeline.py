@@ -1,8 +1,11 @@
 """CPU video pipeline. All media is supplied as a local, authorized file."""
 import json, logging, math, os, re, subprocess, threading, wave
 from pathlib import Path
+from bisect import bisect_left, bisect_right
 
-MAX_SECONDS = int(os.getenv("MAX_VIDEO_SECONDS", "1800"))
+MAX_SECONDS = int(os.getenv("MAX_VIDEO_SECONDS", "7200"))
+CHUNK_SECONDS = 180
+CHUNK_OVERLAP = 2.0
 MODEL_LOCK = threading.Lock()
 _whisper = _embed = None
 log = logging.getLogger(__name__)
@@ -27,22 +30,53 @@ def probe(path):
         raise ValueError("Unsupported video container.")
     return duration, any(s.get("codec_type")=="audio" for s in streams)
 
-def transcribe(path):
-    # FFmpeg already extracted a mono, 16 kHz PCM WAV. Pass normalized samples
-    # directly to faster-whisper, avoiding PyAV decoder version differences.
+def transcribe(path,progress=None,chunk_seconds=CHUNK_SECONDS):
+    """Transcribe overlapping PCM slices, keeping timestamps in source time.
+    Only one slice is in memory; overlap supplies context at chunk edges.
+    """
     import numpy as np
-    with wave.open(str(path), "rb") as audio:
-        if (audio.getnchannels(), audio.getframerate(), audio.getsampwidth()) != (1, 16000, 2):
-            raise ValueError("Expected mono 16 kHz PCM audio.")
-        samples = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
     global _whisper
-    with MODEL_LOCK:
-        if _whisper is None:
-            from faster_whisper import WhisperModel
-            _whisper = WhisperModel(os.getenv("WHISPER_MODEL","base"),device="cpu",compute_type="int8",cpu_threads=2)
-        segments, _ = _whisper.transcribe(samples,vad_filter=True,word_timestamps=True)
-        return [{"start":float(s.start),"end":float(s.end),"text":s.text.strip(),
-                 "words":[{"start":float(w.start),"end":float(w.end),"text":w.word.strip()} for w in (s.words or []) if w.start is not None and w.end is not None]} for s in segments]
+    result=[]
+    with wave.open(str(path),"rb") as audio:
+        if (audio.getnchannels(),audio.getframerate(),audio.getsampwidth()) != (1,16000,2):
+            raise ValueError("Expected mono 16 kHz PCM audio.")
+        rate=audio.getframerate()
+        total=audio.getnframes()
+        core_frames=max(1,round(chunk_seconds*rate))
+        overlap_frames=round(CHUNK_OVERLAP*rate)
+        chunks=max(1,math.ceil(total/core_frames))
+        with MODEL_LOCK:
+            if _whisper is None:
+                from faster_whisper import WhisperModel
+                _whisper=WhisperModel(os.getenv("WHISPER_MODEL","base"),device="cpu",compute_type="int8",cpu_threads=2)
+            for index in range(chunks):
+                core_start=index*core_frames
+                core_end=min(total,core_start+core_frames)
+                read_start=max(0,core_start-overlap_frames)
+                read_end=min(total,core_end+overlap_frames)
+                if read_end<=read_start: continue
+                audio.setpos(read_start)
+                samples=np.frombuffer(audio.readframes(read_end-read_start),dtype="<i2").astype(np.float32)/32768.0
+                segments,_=_whisper.transcribe(samples,vad_filter=True,word_timestamps=True)
+                offset=read_start/rate
+                low,high=core_start/rate,core_end/rate
+                for seg in segments:
+                    words=[]
+                    # Assign each word to its core interval by midpoint. This removes
+                    # duplicate overlap while retaining the real start/end timestamps.
+                    for w in (seg.words or []):
+                        if w.start is None or w.end is None: continue
+                        a,b=offset+float(w.start),offset+float(w.end)
+                        if math.isfinite(a) and math.isfinite(b) and low <= (a+b)/2 < high and b>a:
+                            words.append({"start":max(0.,a),"end":min(total/rate,b),"text":w.word.strip()})
+                    if words:
+                        result.append({"start":words[0]["start"],"end":words[-1]["end"],"text":" ".join(w["text"] for w in words),"words":words})
+                    elif not seg.words:
+                        a,b=offset+float(seg.start),offset+float(seg.end)
+                        if math.isfinite(a) and math.isfinite(b) and low <= (a+b)/2 < high and b>a:
+                            result.append({"start":max(low,a),"end":min(high,b),"text":seg.text.strip(),"words":[]})
+                if progress: progress(index+1,chunks)
+    return sorted(result,key=lambda x:(x["start"],x["end"]))
 
 def semantic_rank(texts):
     """Compare transcript windows with several highlight types and filler."""
@@ -111,10 +145,25 @@ def acoustic_features(profile,start,end):
     e=sorted(x[0] for x in chunk)
     return (.55*e[int(.85*(len(e)-1))]+.45*sum(e)/len(e),max(x[1] for x in chunk))
 
+class TranscriptIndex:
+    """Index ordered segments for fast overlapping-window lookup on long recordings."""
+    def __init__(self,segments):
+        self.segments=sorted(segments,key=lambda s:s["start"])
+        self.starts=[s["start"] for s in self.segments]
+        self.max_ends=[]
+        end=-math.inf
+        for seg in self.segments:
+            end=max(end,seg["end"]); self.max_ends.append(end)
+
+    def between(self,start,end):
+        lo=bisect_right(self.max_ends,start)
+        hi=bisect_left(self.starts,end)
+        return [s for s in self.segments[lo:hi] if s["end"]>start and s["start"]<end]
+
 def window_text(segments,start,end):
+    lookup=segments if isinstance(segments,TranscriptIndex) else TranscriptIndex(segments)
     texts=[]
-    for s in segments:
-        if s["end"]<=start or s["start"]>=end: continue
+    for s in lookup.between(start,end):
         words=s.get("words") or []
         if words:
             texts.append(" ".join(w["text"] for w in words if w["end"]>start and w["start"]<end))
@@ -123,6 +172,7 @@ def window_text(segments,start,end):
 
 def choose_windows(segments,duration,length,count,ranker=semantic_rank,profile=None):
     length=min(length,duration)
+    lookup=TranscriptIndex(segments)
     limit=max(0.,duration-length)
     def clamp(t): return round(max(0.,min(limit,t)),3)
     # Uniform coverage PLUS boundaries and the strongest acoustic events.
@@ -138,12 +188,24 @@ def choose_windows(segments,duration,length,count,ranker=semantic_rank,profile=N
         for i,(energy,rise) in sorted(enumerate(profile),key=lambda x: .45*x[1][0]+.55*x[1][1],reverse=True)[:120]:
             if energy>.5: events.add(clamp(i*.5-length*.35))
     candidates=sorted(grid|boundary|events)
-    # Keep a representative spread plus highest-signal points, cap model workload.
-    if len(candidates)>320:
-        priority=sorted(candidates,key=lambda t:(t in events, bool(REACTION.search(window_text(segments,t,t+length))),t in boundary),reverse=True)[:110]
-        coverage=[candidates[round(i*(len(candidates)-1)/209)] for i in range(210)]
+    # Shortlist within time buckets, preserving late as well as early highlights.
+    # Uniform coverage helps retain quieter stories; local scores favor reactions and audio.
+    cap=480 if duration>1800 else 320
+    if len(candidates)>cap:
+        buckets=min(16,max(4,math.ceil(duration/300)))
+        priority=[]
+        for j in range(buckets):
+            group=[t for t in candidates if min(buckets-1,int(t/max(duration,1)*buckets))==j]
+            def prescore(t):
+                text=window_text(lookup,t,t+length)
+                energy,burst=acoustic_features(profile,t,t+length)
+                return .4*min(len(REACTION.findall(text)),3)+.2*energy+.2*burst+.08*(t in boundary)-.1*min(len(FILLER.findall(text)),2)
+            quota=max(1,int(cap*.55/buckets))
+            priority.extend(sorted(group,key=lambda t:(-prescore(t),t))[:quota])
+        coverage_count=cap-len(priority)
+        coverage=[candidates[round(i*(len(candidates)-1)/max(1,coverage_count-1))] for i in range(coverage_count)]
         candidates=sorted(set(priority+coverage))
-    texts=[window_text(segments,t,t+length) for t in candidates]
+    texts=[window_text(lookup,t,t+length) for t in candidates]
     active=[i for i,t in enumerate(texts) if t.strip()]
     semantic={}
     if active:
@@ -164,8 +226,8 @@ def choose_windows(segments,duration,length,count,ranker=semantic_rank,profile=N
         energy,burst=acoustic_features(profile,start,end)
         meaningful=bool(text)
         # Penalize cuts through spoken phrases, favor a short lead-in and payoff.
-        cut_start=any(s["start"]+.4<start<s["end"]-.4 for s in segments)
-        cut_end=any(s["start"]+.4<end<s["end"]-.4 for s in segments)
+        cut_start=any(s["start"]+.4<start<s["end"]-.4 for s in lookup.between(start-.01,start+.01))
+        cut_end=any(s["start"]+.4<end<s["end"]-.4 for s in lookup.between(end-.01,end+.01))
         boundary_penalty=.07*cut_start+.07*cut_end
         meaning=math.tanh(4*semantic[i]) if i in semantic else 0.
         score=(.48*meaning+.19*hook+.10*density-.13*filler+
@@ -234,14 +296,19 @@ def render(path,folder,clip,segments,caption,framing,index):
 
 def process(path,folder,length,count,caption,framing,update,transcriber=transcribe,ranker=semantic_rank):
     duration,audio=probe(path)
-    update("Transcribing speech",15)
+    update("Extracting audio",10)
     segments=[]
     profile=[]
     if audio:
         wav=folder/"audio.wav"
-        run(["ffmpeg","-nostdin","-y","-v","error","-protocol_whitelist","file,pipe","-i",str(path),"-vn","-ac","1","-ar","16000","-c:a","pcm_s16le",str(wav)])
+        run(["ffmpeg","-nostdin","-y","-v","error","-protocol_whitelist","file,pipe","-i",str(path),"-vn","-ac","1","-ar","16000","-c:a","pcm_s16le",str(wav)],timeout=max(900,math.ceil(duration/4)))
+        update("Analyzing audio energy",13)
         profile=audio_profile(wav)
-        segments=transcriber(wav)
+        update("Transcribing speech",15)
+        if transcriber is transcribe:
+            segments=transcriber(wav,progress=lambda done,total:update(f"Transcribing section {done} of {total}",15+round(28*done/total)))
+        else:
+            segments=transcriber(wav)
         wav.unlink(missing_ok=True)
     update("Ranking speech and audio highlights",45)
     windows=choose_windows(segments,duration,length,count,ranker,profile)

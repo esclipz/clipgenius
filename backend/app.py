@@ -6,13 +6,17 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from .pipeline import process
+from .pipeline import process, MAX_SECONDS
 from .imports import TwitchImport, ImportFailure, parse_source
 
 ROOT=Path(os.getenv("CLIP_DATA_DIR","/tmp/clipgenius-jobs")).resolve()
 ROOT.mkdir(parents=True,exist_ok=True)
 TOKEN=os.getenv("CLIPGENIUS_TOKEN","")
-MAX_BYTES=int(os.getenv("MAX_UPLOAD_MB","300"))*1024*1024
+MAX_BYTES=int(os.getenv("MAX_UPLOAD_MB","4096"))*1024*1024
+UPLOAD_TIMEOUT=int(os.getenv("UPLOAD_TIMEOUT_SECONDS","1800"))
+# Reserve disk room for extracted PCM and rendered output.
+SCRATCH_RESERVE=512*1024*1024
+MAX_CLIPS=10
 TTL=24*3600
 jobs={}
 lock=threading.Lock()
@@ -37,13 +41,18 @@ def clean():
         if p.is_dir() and p.name not in jobs and now-p.stat().st_mtime>TTL:
             shutil.rmtree(p,ignore_errors=True)
 
+@app.get("/api/limits")
+def limits(req:Request):
+    auth(req)
+    return {"max_upload_bytes":MAX_BYTES,"max_video_seconds":MAX_SECONDS,"max_clips":MAX_CLIPS}
+
 @app.get("/api/health")
 def health():
     return {"status":"ready" if TOKEN else "configuration required"}
 
 def validate_options(length,count,framing,source,authorized):
     if not authorized: raise HTTPException(400,"Confirm you have the right to edit and republish the video and all included audio.")
-    if length not in (15,30,45,60) or count not in (1,2,3,4,5) or framing not in ("fit","crop") or source not in ("file","twitch","youtube"):
+    if length not in (15,30,45,60) or not 1 <= count <= MAX_CLIPS or framing not in ("fit","crop") or source not in ("file","twitch","youtube"):
         raise HTTPException(400,"Invalid clip options.")
 
 def reference(source,source_url):
@@ -94,17 +103,33 @@ async def upload(req:Request,length:int=30,count:int=3,captions:bool=True,framin
     try:
         declared=int(req.headers.get("content-length","0"))
     except ValueError: raise HTTPException(400,"Invalid content length.")
-    if declared>MAX_BYTES: raise HTTPException(413,"Video is too large.")
+    if declared<0: raise HTTPException(400,"Invalid content length.")
+    if declared>MAX_BYTES: raise HTTPException(413,"Video is too large for the configured upload limit.")
+    with lock:
+        clean()
+        if shutil.disk_usage(ROOT).free < declared+SCRATCH_RESERVE:
+            raise HTTPException(507,"Not enough free disk space for the upload and video processing. Free up space or use a smaller file.")
     key,folder,path=reserve(source,meta,"Uploading")
     try:
         total=0
+        disk_check=0
         with path.open("wb") as f:
-            async with asyncio.timeout(600):
+            async with asyncio.timeout(UPLOAD_TIMEOUT):
                 async for chunk in req.stream():
                     total+=len(chunk)
-                    if total>MAX_BYTES: raise HTTPException(413,"Video is too large.")
+                    if total>MAX_BYTES: raise HTTPException(413,"Video is too large for the configured upload limit.")
+                    if total>=disk_check:
+                        if shutil.disk_usage(ROOT).free < SCRATCH_RESERVE+len(chunk):
+                            raise HTTPException(507,"Not enough free disk space to complete the upload.")
+                        disk_check=total+64*1024*1024
                     f.write(chunk)
+                    if declared:
+                        with lock: jobs[key]["progress"]=min(4,round(4*total/declared))
         if total==0: raise HTTPException(400,"Empty upload.")
+    except TimeoutError:
+        with lock: jobs.pop(key,None)
+        shutil.rmtree(folder,ignore_errors=True)
+        raise HTTPException(408,"Upload timed out. Try again or use a smaller file.") from None
     except BaseException:
         with lock: jobs.pop(key,None)
         shutil.rmtree(folder,ignore_errors=True)

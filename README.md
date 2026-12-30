@@ -6,7 +6,7 @@ This upgrades the original minimal white/purple dashboard. Vercel remains the st
 - Upload an authorized local video file, including an original Twitch/YouTube recording or creator-provided file.
 - CPU speech recognition via faster-whisper (Whisper base).
 - AI-assisted highlight ranking via FastEmbed BAAI/bge-small-en-v1.5, multiple highlight/filler descriptions, reaction phrases, speech density, phrase boundaries, and recording-relative audio dynamics. No overlapping clips in a single job. If semantic inference is unavailable, speech/audio cues can still rank moments; for speechless videos, audio energy ranks events and quiet or flat audio uses spaced samples. Best suited to English speech. Audio energy is not recognition of laughter or gameplay, and no score predicts virality.
-- Target lengths 15/30/45/60 seconds, 1–5 clips (fewer if the source is short).
+- Target lengths 15/30/45/60 seconds, 1–10 clips (fewer if the source is short).
 - Fit or center crop to 720×1280 (9:16), H.264/AAC MP4.
 - Optional timed burned-in captions and downloadable SRT when speech is detected.
 - Processing status, preview, download and deletion.
@@ -45,8 +45,9 @@ Do not change Domain.com DNS. The domain can remain connected to Vercel.
 ### Worker settings
 - CLIPGENIUS_TOKEN: required random private key; set as server environment secret.
 - ALLOWED_ORIGINS: exact comma-separated frontend origins; defaults to esclips.net, www.esclips.net and localhost.
-- MAX_UPLOAD_MB: default 300.
-- MAX_VIDEO_SECONDS: default 1800 (30 min).
+- MAX_UPLOAD_MB: default 4096 (4 GiB).
+- MAX_VIDEO_SECONDS: default 7200 (two hours).
+- UPLOAD_TIMEOUT_SECONDS: default 1800 (30 minutes to transfer a file).
 - WHISPER_MODEL: default base CPU int8.
 - CLIP_DATA_DIR: default /tmp/clipgenius-jobs.
 - PORT: hosting provider's port, defaults to 8000 in Docker.
@@ -79,7 +80,7 @@ The Twitch tab now supports an existing clip link through the official Helix Get
 6. Create clips > Twitch > Import an authorized Twitch clip link. Paste the clip URL, select processing options, confirm your rights to edit and republish all included material, and click Generate clips.
 7. For a Twitch VOD, use Creator Dashboard > Video Producer to download your own video and select Upload an exported VOD or clip file. For YouTube, open YouTube Studio > Content > menu > Download, or use an authorized original copy; paste the source link and upload the file.
 
-Tokens are scoped, validated before import, held in server memory only, and must be reauthorized after expiration or restart. Disconnect clears the local token. The user may revoke app access in Twitch's connections settings. Only Twitch's official returned clip CDN URLs are accepted; redirects and arbitrary URL downloads are blocked. The source link is stored as a canonical reference, not proof of ownership. The same 300 MB / 30 min default processing limits remain. These are private-beta integrations, not a public multi-user account system. Do not expose the shared beta key or Twitch secrets publicly.
+Tokens are scoped, validated before import, held in server memory only, and must be reauthorized after expiration or restart. Disconnect clears the local token. The user may revoke app access in Twitch's connections settings. Only Twitch's official returned clip CDN URLs are accepted; redirects and arbitrary URL downloads are blocked. The source link is stored as a canonical reference, not proof of ownership. The default processing limits are 4 GiB and two hours, configurable through worker settings. These are private-beta integrations, not a public multi-user account system. Do not expose the shared beta key or Twitch secrets publicly.
 
 Official documentation:
 - https://dev.twitch.tv/docs/authentication/register-app
@@ -89,3 +90,10 @@ Official documentation:
 - https://developers.google.com/youtube/terms/developer-policies/
 
 The provider flow was tested with simulated Twitch responses, including token validation, denied access, restricted CDN addresses, redirect blocking, size limits and the job lifecycle. Live OAuth and real Twitch clip downloads need a configured app and authorized Twitch account for verification.
+
+
+## Longer recordings (local beta)
+
+The default maximum is now 4 GiB per file and two hours of video. Up to ten non-overlapping clips can be requested per job (the engine may return fewer). Uploads stream to disk, report browser upload progress, enforce configured limits, and reserve 512 MiB of space for processing. Speech recognition uses three-minute PCM sections with two seconds of context at each boundary and absolute timestamps. The ranking shortlists candidates across time buckets to keep late-stream moments in consideration. Processing is still CPU-based; a two-hour recording can take substantial time. Keep the computer awake, and have ample free disk space for the original file, extracted audio, model weights, and clips. The app still retains jobs temporarily and supports one active job.
+
+The default size and time limits can be reduced in the private server environment file. No direct full-VOD or public YouTube download is enabled. Regression tests cover synthetic chunk boundaries and a two-hour transcript, the size/disk checks, and actual short FFmpeg rendering. A real two-hour/4 GiB end-to-end test was not run in development; begin with a 30–60 minute authorized file and monitor local memory and disk.

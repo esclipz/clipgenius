@@ -1,6 +1,6 @@
 "use strict";
 const $=id=>document.getElementById(id);
-let base="",key="",source="file",connected=false,active=false,pollTimer=null,session=0,urls=[],twitchConnected=false;
+let base="",key="",source="file",connected=false,active=false,pollTimer=null,session=0,urls=[],twitchConnected=false,serverLimits=null;
 function status(message,error=false){$("jobStatus").textContent=message;$("jobStatus").classList.toggle("error",error)}
 function nav(page){document.querySelectorAll(".nav button").forEach(b=>b.classList.toggle("active",b.dataset.page===page));$("crumb").textContent=page;$("pageTitle").textContent=page==="Overview"?"Your clipping workspace":page;$("pageDesc").textContent=({Overview:"Turn your authorized videos into short-form clips.","My clips":"Preview and download your finished clips.","Create clips":"Start a new AI clipping job.",Uploads:"Review processing history.",Settings:"Connect or disconnect your processing service."})[page];$("settings").classList.toggle("hidden",page!=="Settings");$("stats").classList.toggle("hidden",page!=="Overview");$("createGrid").classList.toggle("hidden",!["Overview","Create clips"].includes(page));$("library").classList.toggle("hidden",!["Overview","My clips"].includes(page));$("uploads").classList.toggle("hidden",page!=="Uploads")}
 document.querySelectorAll("[data-page]").forEach(b=>b.addEventListener("click",()=>nav(b.dataset.page)));
@@ -39,11 +39,24 @@ $("twitchConnect").onclick=async()=>{try{const r=await(await request("/api/twitc
 $("twitchDisconnect").onclick=async()=>{try{await request("/api/twitch/connection",{method:"DELETE"});$("twitchAuthorize").classList.add("hidden");await refreshTwitch()}catch(e){$("twitchNote").textContent=e.message}};
 function validBase(raw){const u=new URL(raw);if(u.username||u.password||u.search||u.hash||u.pathname!=="/")throw Error("Enter only the server origin, without a path.");if(u.protocol!=="https:"&&!(u.protocol==="http:"&&["localhost","127.0.0.1"].includes(u.hostname)))throw Error("Use HTTPS or a local development server.");return u.origin;}
 async function request(path,options={}){const r=await fetch(base+path,{...options,headers:{...options.headers,Authorization:"Bearer "+key}});if(!r.ok){let msg="Request failed ("+r.status+")";try{const j=await r.json();if(typeof j.detail==="string")msg=j.detail;}catch{}throw Error(msg)}return r}
+function formatSize(bytes){return bytes>=1024**3?Number((bytes/1024**3).toFixed(1))+" GB":Math.round(bytes/1024**2)+" MB"}
+async function refreshLimits(s=session){
+ try{const v=await(await request("/api/limits")).json();if(s!==session)return;serverLimits=v;$("fileLimit").textContent="Video file (up to "+formatSize(v.max_upload_bytes)+" / "+Math.floor(v.max_video_seconds/60)+" min)";for(const o of $("count").options)o.disabled=Number(o.value)>v.max_clips;if(Number($("count").value)>v.max_clips)$("count").value=String(v.max_clips)}
+ catch{if(s===session){serverLimits=null;$("fileLimit").textContent="Video file (server limit unknown)"}}
+}
+function uploadFile(path,file,s){
+ return new Promise((resolve,reject)=>{
+ const xhr=new XMLHttpRequest();xhr.open("POST",base+path);xhr.setRequestHeader("Authorization","Bearer "+key);xhr.setRequestHeader("Content-Type","application/octet-stream");
+ xhr.upload.onprogress=e=>{if(s!==session||!e.lengthComputable)return;const pct=Math.round(100*e.loaded/e.total);status("Uploading video… "+pct+"% ("+formatSize(e.loaded)+" / "+formatSize(e.total)+")");$("jobProgress").classList.remove("hidden");$("progressFill").style.width=pct+"%"};
+ xhr.onload=()=>{if(xhr.status>=200&&xhr.status<300){if(s===session){status("Upload complete. Processing has started.");$("progressFill").style.width="5%"}resolve();return}let msg="Upload failed ("+xhr.status+")";try{const j=JSON.parse(xhr.responseText);if(typeof j.detail==="string")msg=j.detail}catch{}reject(Error(msg))};
+ xhr.onerror=()=>reject(Error("Upload lost the connection. Check that Docker and the local server are running."));xhr.onabort=()=>reject(Error("Upload canceled."));xhr.send(file);
+ })
+}
 function resetLibrary(){urls.forEach(URL.revokeObjectURL);urls=[];$("clips").replaceChildren();$("jobs").replaceChildren();for(const id of ["clipCount","finishedCount","activeCount"])$(id).textContent="—";$("empty").textContent="No clips to display. Connect a server to load your library.";}
-function disconnect(){session++;clearTimeout(pollTimer);connected=false;active=false;base=key="";setTwitch({});$("twitchAuthorize").classList.add("hidden");$("token").value="";$("connection").textContent="Not connected";$("connectMessage").textContent="Disconnected.";$("submitJob").disabled=false;$("jobProgress").classList.add("hidden");resetLibrary();status("Connect your processing server in Settings to begin.")}
+function disconnect(){session++;clearTimeout(pollTimer);connected=false;active=false;base=key="";serverLimits=null;$("fileLimit").textContent="Video file (connect server to check limits)";setTwitch({});$("twitchAuthorize").classList.add("hidden");$("token").value="";$("connection").textContent="Not connected";$("connectMessage").textContent="Disconnected.";$("submitJob").disabled=false;$("jobProgress").classList.add("hidden");resetLibrary();status("Connect your processing server in Settings to begin.")}
 $("disconnect").onclick=disconnect;
 $("apiUrl").value=["8000","8001"].includes(location.port)?location.origin:"";
-$("connectForm").onsubmit=async e=>{e.preventDefault();if(active){$("connectMessage").textContent="Wait for the current job to finish.";return}try{session++;clearTimeout(pollTimer);connected=false;resetLibrary();base=validBase($("apiUrl").value.trim());key=$("token").value;const jobs=await(await request("/api/jobs")).json();connected=true;$("connection").textContent="Server connected";$("connectMessage").textContent="Connected successfully.";showJobs(jobs);status("Ready to generate clips.");await refreshTwitch(session);schedule(session)}catch(e){connected=false;key="";$("connection").textContent="Not connected";$("connectMessage").textContent=e.message}};
+$("connectForm").onsubmit=async e=>{e.preventDefault();if(active){$("connectMessage").textContent="Wait for the current job to finish.";return}try{session++;clearTimeout(pollTimer);connected=false;resetLibrary();base=validBase($("apiUrl").value.trim());key=$("token").value;const jobs=await(await request("/api/jobs")).json();connected=true;$("connection").textContent="Server connected";$("connectMessage").textContent="Connected successfully.";showJobs(jobs);status("Ready to generate clips.");await refreshLimits(session);await refreshTwitch(session);schedule(session)}catch(e){connected=false;key="";$("connection").textContent="Not connected";$("connectMessage").textContent=e.message}};
 function schedule(s){clearTimeout(pollTimer);pollTimer=setTimeout(async()=>{if(s!==session||!connected)return;try{await refresh(s);await refreshTwitch(s)}catch(e){status(e.message,true)}if(s===session&&connected)schedule(s)},4000)}
 function node(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n}
 async function getFile(job,file){return (await request("/api/jobs/"+job+"/files/"+encodeURIComponent(file))).blob()}
@@ -65,13 +78,14 @@ $("createForm").onsubmit=async e=>{
  e.preventDefault();if(!connected){nav("Settings");$("connectMessage").textContent="Connect the processing server first.";return}if(active)return;
  const link=isTwitchLink(),file=$("videoFile").files[0],ref=$("sourceUrl").value.trim();
  if(!link&&!file||!$("authorized").checked)return;
+ if(!link&&serverLimits&&file.size>serverLimits.max_upload_bytes){status("File exceeds the current server upload limit ("+formatSize(serverLimits.max_upload_bytes)+").",true);return}
  if(link&&!twitchConnected){nav("Settings");$("twitchNote").textContent="Connect your broadcaster or authorized editor account first.";return}
  active=true;$("submitJob").disabled=true;status(link?"Starting authorized Twitch import…":"Uploading your video…");clearTimeout(pollTimer);const s=session;
  let failure="";
  try{
  const params=new URLSearchParams({length:$("length").value,count:$("count").value,captions:$("captions").value,framing:$("framing").value,authorized:"true",source});
  if(source!=="file"&&ref)params.set("source_url",ref);
- await request((link?"/api/jobs/twitch?":"/api/jobs?")+params,link?{method:"POST"}:{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:file});
+ if(link){await request("/api/jobs/twitch?"+params,{method:"POST"})}else{await uploadFile("/api/jobs?"+params,file,s)}
  if(s===session){status("Job accepted. Processing has started.");await refresh(s)}
  }catch(e){failure=e.message}
  finally{if(s===session){active=false;try{await refresh(s)}catch{}schedule(s);if($("activeCount").textContent==="0")$("submitJob").disabled=false;if(failure)status(failure,true)}}

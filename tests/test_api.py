@@ -28,6 +28,19 @@ class ApiTest(unittest.TestCase):
                 self.assertEqual(c.get(f"/api/jobs/{key}/files/source.video",headers=token).status_code,404)
                 self.assertEqual(c.delete(f"/api/jobs/{key}",headers=token).status_code,200)
                 self.assertEqual(c.get(f"/api/jobs/{key}",headers=token).status_code,404)
+    def test_limits_and_disk_protection(self):
+        token={"Authorization":"Bearer test-key","Content-Type":"application/octet-stream"}
+        with TestClient(app.app) as c:
+            self.assertEqual(c.get("/api/limits").status_code,401)
+            limits=c.get("/api/limits",headers=token).json()
+            self.assertEqual(limits["max_upload_bytes"],4096*1024*1024)
+            self.assertEqual(limits["max_video_seconds"],7200)
+            self.assertEqual(limits["max_clips"],10)
+            with patch.object(app,"MAX_BYTES",3):
+                self.assertEqual(c.post("/api/jobs?authorized=true",headers=token,content=b"1234").status_code,413)
+            with patch.object(app.shutil,"disk_usage",return_value=type("Disk",(),{"free":100})()):
+                self.assertEqual(c.post("/api/jobs?authorized=true",headers=token,content=b"x").status_code,507)
+            self.assertEqual(c.post("/api/jobs?authorized=true&count=11",headers=token,content=b"x").status_code,400)
     def test_import_requires_permission_and_platform_link(self):
         token={"Authorization":"Bearer test-key","Content-Type":"application/octet-stream"}
         with TestClient(app.app) as c:
