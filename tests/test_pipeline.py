@@ -1,8 +1,28 @@
-import json, os, subprocess, tempfile, unittest
+import json, os, subprocess, tempfile, unittest, wave
+from unittest.mock import patch
+import numpy as np
+from backend import pipeline
 from pathlib import Path
 from backend.pipeline import process, choose_windows, probe
 
 class PipelineTest(unittest.TestCase):
+    def test_transcription_uses_pcm_array_not_pyav(self):
+        with tempfile.TemporaryDirectory() as d:
+            wav=Path(d)/"audio.wav"
+            original=np.array([-32768,0,16384,32767],dtype="<i2")
+            with wave.open(str(wav),"wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(16000)
+                out.writeframes(original.tobytes())
+            class FakeWhisper:
+                def transcribe(self,samples,**kwargs):
+                    assert isinstance(samples,np.ndarray)
+                    assert samples.dtype==np.float32
+                    np.testing.assert_allclose(samples,original.astype(np.float32)/32768)
+                    return iter([]),None
+            with patch.object(pipeline,"_whisper",FakeWhisper()):
+                self.assertEqual(pipeline.transcribe(wav),[])
     def test_real_mp4_and_captions(self):
         with tempfile.TemporaryDirectory() as d:
             folder=Path(d); source=folder/"source.mp4"
