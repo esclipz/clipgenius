@@ -54,10 +54,38 @@ Do not change Domain.com DNS. The domain can remain connected to Vercel.
 ## Limitations and production requirements
 One active job, ten retained jobs and one shared private key. Anyone with the key can access all jobs, so do not share it publicly. Job state is in memory; restarts can lose the library. Outputs are temporary; expired jobs are removed on API cleanup after 24 hours. Download immediately. One process/instance only. Before a public launch, add individual authentication, database, durable job queue/storage, independent scheduled cleanup, quotas, isolated media sandbox, monitoring, privacy policies and abuse controls. Uploads are streamed and size-limited. No arbitrary network URL is fetched.
 
-Direct Twitch/YouTube link extraction is not supported; use an original/officially exported or creator-provided copy with permission to republish. YouTube API developer policies restrict downloading audiovisual content without prior written approval: https://developers.google.com/youtube/terms/developer-policies/. Public links do not establish rights. Automated YouTube/TikTok posting and public registration are future milestones, requiring approved OAuth apps, consent, scopes and policy checks. This release supports manual MP4 downloads.
+Authorized existing Twitch clip links are supported through the official clip download API (see setup below). Full Twitch VODs and YouTube videos require an original/officially exported or creator-provided copy with permission to republish. YouTube API developer policies restrict downloading audiovisual content without prior written approval: https://developers.google.com/youtube/terms/developer-policies/. Public links do not establish rights. Automated YouTube/TikTok posting and public registration are future milestones, requiring approved OAuth apps, consent, scopes and policy checks. This release supports manual MP4 downloads.
 
 ## Costs and credentials
 Local testing requires no paid API or hosting, but uses your computer, internet and electricity. Vercel remains the frontend under your existing plan and terms. Separate hosted worker compute, disk and bandwidth may cost money. Example Render pricing: 1 CPU/2 GB $25/month, 2 CPU/4 GB $85/month (https://render.com/pricing). Neither tier is benchmarked for this app. 512 MB free instances are not recommended for both models plus FFmpeg. Check current prices before buying. Vercel Functions have execution, memory, bundle and body-size limits; upload directly to the worker: https://vercel.com/docs/functions/limitations.
 
 ## Verification
 Run python -m unittest discover -s tests -v (httpx needed for FastAPI TestClient) and node --check public/app.js. Tests verify authenticated API lifecycle with mocked worker, highlight scoring with fixture model, and actual FFmpeg render with synthetic video and fixture transcript (H.264 720×1280, AAC, captions). AI weights were unavailable in the development workspace, so actual inference/model download, remote hosting and production deployment remain unverified. The fixture transcript is not evidence of working speech recognition.
+
+## Authorized Twitch and YouTube URL workflow
+
+The Twitch tab now supports an existing clip link through the official Helix Get Clips Download endpoint. It requires a Twitch account that owns the clip's channel or is an authorized channel editor. A valid public link does not mean it can be downloaded or republished. Full Twitch VOD links and YouTube watch/Shorts links are source references: upload an officially exported file or creator-provided copy. YouTube Studio can download the channel owner's videos; the YouTube API does not provide a general media download feature. ClipGenius never scrapes media from a public YouTube link.
+
+### Configure Twitch local testing
+1. Log into https://dev.twitch.tv/console/apps and register a Twitch application. Twitch requires a verified account and two-factor authentication. Give it a unique name, select the closest application category, and choose a confidential client (server-side secret).
+2. Register exactly http://localhost:8001/api/twitch/callback as the OAuth redirect URL.
+3. Copy the Client ID and generate a Client Secret. Keep the secret private. In the extracted project's folder create a file named .env from .env.example and replace the placeholder values. Never commit .env or share the secret or access tokens in screenshots or messages.
+4. Download any existing clips before stopping the old container (the beta library is temporary). Build the new Docker image, then start it:
+
+    docker build -t clipgenius-v2 .
+    docker run --rm --name clipgenius-beta -p 127.0.0.1:8001:8000 --env-file .env clipgenius-v2
+
+5. Open http://localhost:8001, connect the processing server in Settings using your private CLIPGENIUS_TOKEN, select My own channel or Authorized channel editor, click Connect Twitch, then Continue to Twitch authorization. Log in/authorize only on Twitch. When the callback confirms the account connection, return to ClipGenius.
+6. Create clips > Twitch > Import an authorized Twitch clip link. Paste the clip URL, select processing options, confirm your rights to edit and republish all included material, and click Generate clips.
+7. For a Twitch VOD, use Creator Dashboard > Video Producer to download your own video and select Upload an exported VOD or clip file. For YouTube, open YouTube Studio > Content > menu > Download, or use an authorized original copy; paste the source link and upload the file.
+
+Tokens are scoped, validated before import, held in server memory only, and must be reauthorized after expiration or restart. Disconnect clears the local token. The user may revoke app access in Twitch's connections settings. Only Twitch's official returned clip CDN URLs are accepted; redirects and arbitrary URL downloads are blocked. The source link is stored as a canonical reference, not proof of ownership. The same 300 MB / 30 min default processing limits remain. These are private-beta integrations, not a public multi-user account system. Do not expose the shared beta key or Twitch secrets publicly.
+
+Official documentation:
+- https://dev.twitch.tv/docs/authentication/register-app
+- https://dev.twitch.tv/docs/api/reference/clips
+- https://help.twitch.tv/s/article/video-on-demand
+- https://support.google.com/youtube/answer/56100
+- https://developers.google.com/youtube/terms/developer-policies/
+
+The provider flow was tested with simulated Twitch responses, including token validation, denied access, restricted CDN addresses, redirect blocking, size limits and the job lifecycle. Live OAuth and real Twitch clip downloads need a configured app and authorized Twitch account for verification.
