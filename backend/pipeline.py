@@ -1,5 +1,5 @@
 """CPU video pipeline. All media is supplied as a local, authorized file."""
-import json, math, os, re, subprocess, threading
+import json, math, os, re, subprocess, threading, wave
 from pathlib import Path
 
 MAX_SECONDS = int(os.getenv("MAX_VIDEO_SECONDS", "1800"))
@@ -27,12 +27,19 @@ def probe(path):
     return duration, any(s.get("codec_type")=="audio" for s in streams)
 
 def transcribe(path):
+    # FFmpeg already extracted a mono, 16 kHz PCM WAV. Pass normalized samples
+    # directly to faster-whisper, avoiding PyAV decoder version differences.
+    import numpy as np
+    with wave.open(str(path), "rb") as audio:
+        if (audio.getnchannels(), audio.getframerate(), audio.getsampwidth()) != (1, 16000, 2):
+            raise ValueError("Expected mono 16 kHz PCM audio.")
+        samples = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
     global _whisper
     with MODEL_LOCK:
         if _whisper is None:
             from faster_whisper import WhisperModel
             _whisper = WhisperModel(os.getenv("WHISPER_MODEL","base"),device="cpu",compute_type="int8",cpu_threads=2)
-        segments, _ = _whisper.transcribe(str(path),vad_filter=True,word_timestamps=True)
+        segments, _ = _whisper.transcribe(samples,vad_filter=True,word_timestamps=True)
         return [{"start":float(s.start),"end":float(s.end),"text":s.text.strip(),
                  "words":[{"start":float(w.start),"end":float(w.end),"text":w.word.strip()} for w in (s.words or []) if w.start is not None and w.end is not None]} for s in segments]
 
