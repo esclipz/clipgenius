@@ -1,27 +1,63 @@
-# ClipGenius starter
+# ClipGenius v2 — private beta
 
-This is the first front-end prototype for ClipGenius, a minimal creator dashboard.
+This upgrades the original minimal white/purple dashboard. Vercel remains the static frontend and a separate Python worker performs real media processing.
 
-## Run it
-Open `index.html` in a modern browser. No build tools are needed.
+## Features
+- Upload an authorized local video file, including an original Twitch/YouTube recording or creator-provided file.
+- CPU speech recognition via faster-whisper (Whisper base).
+- AI-assisted semantic highlight ranking via FastEmbed BAAI/bge-small-en-v1.5; transcript windows are compared against highlight and filler descriptions with a small speech-density boost. Best suited to English spoken highlights; silent videos use spaced samples. No guarantee of virality.
+- Target lengths 15/30/45/60 seconds, 1–5 clips (fewer if the source is short).
+- Fit or center crop to 720×1280 (9:16), H.264/AAC MP4.
+- Optional timed burned-in captions and downloadable SRT when speech is detected.
+- Processing status, preview, download and deletion.
+- Private beta access key for processing and downloads.
 
-## What is included
-- Responsive dashboard layout
-- Twitch / YouTube URL entry and basic URL validation
-- Clip format and length selectors
-- Viral-moment and caption toggles
-- Demo recent-clips library
-- Navigation and prototype feedback states
+## Local test (no hosting fees)
+Use Python 3.11/3.12 plus FFmpeg (libx264, libass, DejaVu Sans font), or Docker Desktop. The first AI job downloads the model weights from their repositories; internet access is needed. No paid AI API key is required. CPU processing may take several minutes.
 
-## Important: prototype vs. production
-This is a front-end prototype, not a deployed production service. It does not download or process third-party videos, generate clips/captions, create accounts, store user data, or publish to YouTube/TikTok yet.
+Docker commands, from the extracted project folder:
 
-A production build still needs:
-1. Authentication and database (for example, Supabase).
-2. A secure backend/job queue and video storage.
-3. A media pipeline (FFmpeg) plus speech-to-text and highlight scoring.
-4. Rights-aware source ingestion for videos the user owns or is authorized to repurpose.
-5. OAuth integrations and upload flows for YouTube and TikTok, subject to each platform's API review, scopes, and policies.
-6. Hosting, secrets management, rate limits, abuse prevention, and privacy/legal pages.
+    docker build -t clipgenius-v2 .
+    docker run --rm -p 127.0.0.1:8000:8000 -e CLIPGENIUS_TOKEN=REPLACE_WITH_YOUR_OWN_LONG_RANDOM_KEY clipgenius-v2
 
-Never put API secrets in browser code.
+Alternatively, install Python requirements in a virtual environment:
+
+    python -m venv .venv
+    python -m pip install -r requirements.txt
+
+Activate the environment first (Windows PowerShell: .venv/Scripts/Activate.ps1; macOS/Linux: source .venv/bin/activate). Set CLIPGENIUS_TOKEN in your shell (PowerShell: $env:CLIPGENIUS_TOKEN="YOUR_LONG_RANDOM_KEY"; macOS/Linux: export CLIPGENIUS_TOKEN="YOUR_LONG_RANDOM_KEY"), then start:
+
+    python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
+
+Use Docker on Windows to avoid FFmpeg subtitle filter path-escaping differences. Ensure FFmpeg/ffprobe are on PATH if using Python directly.
+
+Open http://localhost:8000, select Settings, connect to http://localhost:8000 with your access key, and upload a short authorized recording. Do not share the key.
+
+## Deploy to the existing GitHub/Vercel project
+Do not change Domain.com DNS. The domain can remain connected to Vercel.
+
+1. Back up the current repository. In GitHub Desktop, clone esclipz/clipgenius, create a new branch called clipgenius-v2, and copy the extracted project contents into the clone (not the containing folder). Review changes, commit and push the branch. Vercel can create a preview deployment.
+2. Deploy the worker separately to a Docker-capable service using the Dockerfile. Configure one instance and one process. Render is one possible provider. Do not purchase a plan until you have tested locally and approved the cost.
+3. Set CLIPGENIUS_TOKEN to a private random key in the worker environment. Set ALLOWED_ORIGINS to the exact Vercel preview origin and production origins https://esclips.net,https://www.esclips.net, comma-separated, no wildcard or paths.
+4. Open the preview, use Settings to connect to the worker HTTPS URL and key, then test upload, inference, render, preview, download and deletion. Check logs and model memory/CPU consumption.
+5. Only after the preview works, merge your branch into the production branch configured by Vercel and verify https://esclips.net. No DNS changes are needed.
+
+### Worker settings
+- CLIPGENIUS_TOKEN: required random private key; set as server environment secret.
+- ALLOWED_ORIGINS: exact comma-separated frontend origins; defaults to esclips.net, www.esclips.net and localhost.
+- MAX_UPLOAD_MB: default 300.
+- MAX_VIDEO_SECONDS: default 1800 (30 min).
+- WHISPER_MODEL: default base CPU int8.
+- CLIP_DATA_DIR: default /tmp/clipgenius-jobs.
+- PORT: hosting provider's port, defaults to 8000 in Docker.
+
+## Limitations and production requirements
+One active job, ten retained jobs and one shared private key. Anyone with the key can access all jobs, so do not share it publicly. Job state is in memory; restarts can lose the library. Outputs are temporary; expired jobs are removed on API cleanup after 24 hours. Download immediately. One process/instance only. Before a public launch, add individual authentication, database, durable job queue/storage, independent scheduled cleanup, quotas, isolated media sandbox, monitoring, privacy policies and abuse controls. Uploads are streamed and size-limited. No arbitrary network URL is fetched.
+
+Direct Twitch/YouTube link extraction is not supported; use an original/officially exported or creator-provided copy with permission to republish. YouTube API developer policies restrict downloading audiovisual content without prior written approval: https://developers.google.com/youtube/terms/developer-policies/. Public links do not establish rights. Automated YouTube/TikTok posting and public registration are future milestones, requiring approved OAuth apps, consent, scopes and policy checks. This release supports manual MP4 downloads.
+
+## Costs and credentials
+Local testing requires no paid API or hosting, but uses your computer, internet and electricity. Vercel remains the frontend under your existing plan and terms. Separate hosted worker compute, disk and bandwidth may cost money. Example Render pricing: 1 CPU/2 GB $25/month, 2 CPU/4 GB $85/month (https://render.com/pricing). Neither tier is benchmarked for this app. 512 MB free instances are not recommended for both models plus FFmpeg. Check current prices before buying. Vercel Functions have execution, memory, bundle and body-size limits; upload directly to the worker: https://vercel.com/docs/functions/limitations.
+
+## Verification
+Run python -m unittest discover -s tests -v (httpx needed for FastAPI TestClient) and node --check public/app.js. Tests verify authenticated API lifecycle with mocked worker, highlight scoring with fixture model, and actual FFmpeg render with synthetic video and fixture transcript (H.264 720×1280, AAC, captions). AI weights were unavailable in the development workspace, so actual inference/model download, remote hosting and production deployment remain unverified. The fixture transcript is not evidence of working speech recognition.

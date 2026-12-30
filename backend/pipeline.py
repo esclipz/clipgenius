@@ -1,0 +1,135 @@
+"""CPU video pipeline. All media is supplied as a local, authorized file."""
+import json, math, os, re, subprocess, threading
+from pathlib import Path
+
+MAX_SECONDS = int(os.getenv("MAX_VIDEO_SECONDS", "1800"))
+MODEL_LOCK = threading.Lock()
+_whisper = _embed = None
+
+def run(args, timeout=900):
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    if p.returncode:
+        raise RuntimeError("Media processing failed. Check that the input is a supported, intact video.")
+    return p.stdout
+
+def probe(path):
+    data = json.loads(run(["ffprobe","-v","error","-protocol_whitelist","file,pipe","-show_format","-show_streams","-of","json",str(path)],30))
+    streams = data.get("streams",[])
+    duration = float(data.get("format",{}).get("duration",0))
+    if not math.isfinite(duration) or not 2 <= duration <= MAX_SECONDS:
+        raise ValueError(f"Video must be 2 seconds to {MAX_SECONDS//60} minutes long.")
+    video = next((s for s in streams if s.get("codec_type")=="video" and not s.get("disposition",{}).get("attached_pic")),None)
+    if not video or not 0 < video.get("width",0) <= 4096 or not 0 < video.get("height",0) <= 4096:
+        raise ValueError("A video track up to 4096 × 4096 is required.")
+    allowed_formats = {"mov","mp4","m4a","3gp","3g2","mj2","matroska","webm","avi","mpegts"}
+    if not allowed_formats.intersection(data["format"].get("format_name","").split(",")):
+        raise ValueError("Unsupported video container.")
+    return duration, any(s.get("codec_type")=="audio" for s in streams)
+
+def transcribe(path):
+    global _whisper
+    with MODEL_LOCK:
+        if _whisper is None:
+            from faster_whisper import WhisperModel
+            _whisper = WhisperModel(os.getenv("WHISPER_MODEL","base"),device="cpu",compute_type="int8",cpu_threads=2)
+        segments, _ = _whisper.transcribe(str(path),vad_filter=True,word_timestamps=True)
+        return [{"start":float(s.start),"end":float(s.end),"text":s.text.strip(),
+                 "words":[{"start":float(w.start),"end":float(w.end),"text":w.word.strip()} for w in (s.words or []) if w.start is not None and w.end is not None]} for s in segments]
+
+def semantic_rank(texts):
+    global _embed
+    import numpy as np
+    with MODEL_LOCK:
+        if _embed is None:
+            from fastembed import TextEmbedding
+            _embed = TextEmbedding(model_name="BAAI/bge-small-en-v1.5",threads=2)
+        prompts = ["A surprising reveal, funny reaction, exciting gameplay clutch, dramatic turning point, memorable punchline or compelling story with a strong hook.",
+                   "Routine introduction, repetitive filler, silence, housekeeping and unimportant small talk."]
+        vectors = np.array(list(_embed.embed(prompts+texts)))
+    vectors /= np.maximum(np.linalg.norm(vectors,axis=1,keepdims=True),1e-8)
+    return (vectors[2:] @ vectors[0] - vectors[2:] @ vectors[1]).tolist()
+
+def choose_windows(segments,duration,length,count,ranker=semantic_rank):
+    length=min(length,duration)
+    candidates={round(max(0,min(duration-length,i)),2) for i in range(0,max(1,int(duration-length)+1),max(5,int(length/2)))}
+    candidates.add(round(max(0,duration-length),2))
+    for seg in segments:
+        candidates.add(round(max(0,min(duration-length,seg["start"]-0.5)),2))
+    candidates=sorted(candidates)
+    # Bound inference time on long transcripts.
+    if len(candidates)>240:
+        candidates=[candidates[round(i*(len(candidates)-1)/239)] for i in range(240)]
+    texts=[" ".join(s["text"] for s in segments if s["end"]>start and s["start"]<start+length)[:1800] for start in candidates]
+    active=[i for i,t in enumerate(texts) if t.strip()]
+    scores=[-2.0]*len(candidates)
+    if active:
+        for i,score in zip(active,ranker([texts[i] for i in active])):
+            scores[i]=float(score)+min(len(texts[i].split())/80,1)*.12
+    ordered=sorted(range(len(candidates)),key=lambda i:(scores[i],-candidates[i]),reverse=True)
+    chosen=[]
+    for i in ordered:
+        start=candidates[i]
+        if any(abs(start-c["start"]) < length*.65 for c in chosen):
+            continue
+        words=texts[i].split()
+        title=" ".join(words[:9]).strip(" ,.!?") or f"Highlight at {int(start)//60}:{int(start)%60:02}"
+        chosen.append({"start":start,"end":min(duration,start+length),"title":title,"transcript":texts[i],"method":"AI semantic ranking" if texts[i].strip() else "Evenly spaced fallback (no speech)"})
+        if len(chosen)>=count: break
+    return chosen
+
+def stamp(seconds):
+    ms=max(0,round(seconds*1000)); h,ms=divmod(ms,3600000); m,ms=divmod(ms,60000); s,ms=divmod(ms,1000)
+    return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+def captions_for(segments,start,end,out):
+    cues=[]
+    for seg in segments:
+        words=seg.get("words",[])
+        if words:
+            for i in range(0,len(words),5):
+                group=words[i:i+5]
+                a,b=group[0]["start"],group[-1]["end"]
+                txt=" ".join(w["text"] for w in group if w["end"]>start and w["start"]<end)
+                if txt and b>start and a<end: cues.append((max(a,start)-start,min(b,end)-start,txt))
+        elif seg["end"]>start and seg["start"]<end:
+            cues.append((max(seg["start"],start)-start,min(seg["end"],end)-start,seg["text"]))
+    lines=[]
+    for a,b,t in sorted(cues):
+        if b<=a: continue
+        t=re.sub(r"[\r\n<>]", " ",t)
+        lines.append(f"{len(lines)+1}\n{stamp(a)} --> {stamp(b)}\n{t}\n")
+    out.write_text("\n".join(lines),encoding="utf-8")
+    return bool(lines)
+
+def render(path,folder,clip,segments,caption,framing,index):
+    out=folder/f"clip-{index}.mp4"
+    srt=folder/f"clip-{index}.srt"
+    start,end=clip["start"],clip["end"]
+    has_captions=captions_for(segments,start,end,srt) if caption else False
+    if not has_captions: srt.unlink(missing_ok=True)
+    filt=("scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280" if framing=="crop" else
+          "scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2:color=0x111111")
+    filt+=",setsar=1"
+    if has_captions:
+        # Path is generated server-side inside a UUID directory.
+        filt+=f",subtitles={srt}:force_style='FontName=DejaVu Sans,FontSize=19,Bold=1,Outline=2,Shadow=0,Alignment=2,MarginV=55,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000'"
+    run(["ffmpeg","-nostdin","-y","-v","error","-protocol_whitelist","file,pipe","-ss",str(start),"-i",str(path),"-t",str(end-start),
+         "-map","0:v:0","-map","0:a:0?","-vf",filt,"-c:v","libx264","-preset","veryfast","-crf","23","-pix_fmt","yuv420p","-r","30","-threads","2","-c:a","aac","-b:a","128k","-movflags","+faststart",str(out)])
+    return {**clip,"file":out.name,"captions":srt.name if has_captions else None,"duration":round(end-start,2)}
+
+def process(path,folder,length,count,caption,framing,update,transcriber=transcribe,ranker=semantic_rank):
+    duration,audio=probe(path)
+    update("Transcribing speech",15)
+    segments=[]
+    if audio:
+        wav=folder/"audio.wav"
+        run(["ffmpeg","-nostdin","-y","-v","error","-protocol_whitelist","file,pipe","-i",str(path),"-vn","-ac","1","-ar","16000","-c:a","pcm_s16le",str(wav)])
+        segments=transcriber(wav)
+        wav.unlink(missing_ok=True)
+    update("Ranking highlights",45)
+    windows=choose_windows(segments,duration,length,count,ranker)
+    clips=[]
+    for i,w in enumerate(windows,1):
+        update(f"Rendering clip {i} of {len(windows)}",50+int(45*(i-1)/len(windows)))
+        clips.append(render(path,folder,w,segments,caption,framing,i))
+    return clips
