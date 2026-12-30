@@ -5,7 +5,7 @@ This upgrades the original minimal white/purple dashboard. Vercel remains the st
 ## Features
 - Upload an authorized local video file, including an original Twitch/YouTube recording or creator-provided file.
 - CPU speech recognition via faster-whisper (Whisper base).
-- AI-assisted semantic highlight ranking via FastEmbed BAAI/bge-small-en-v1.5; transcript windows are compared against highlight and filler descriptions with a small speech-density boost. Best suited to English spoken highlights; silent videos use spaced samples. No guarantee of virality.
+- AI-assisted highlight ranking via FastEmbed BAAI/bge-small-en-v1.5, multiple highlight/filler descriptions, reaction phrases, speech density, phrase boundaries, and recording-relative audio dynamics. No overlapping clips in a single job. If semantic inference is unavailable, speech/audio cues can still rank moments; for speechless videos, audio energy ranks events and quiet or flat audio uses spaced samples. Best suited to English speech. Audio energy is not recognition of laughter or gameplay, and no score predicts virality.
 - Target lengths 15/30/45/60 seconds, 1–5 clips (fewer if the source is short).
 - Fit or center crop to 720×1280 (9:16), H.264/AAC MP4.
 - Optional timed burned-in captions and downloadable SRT when speech is detected.

@@ -43,6 +43,44 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(len(c),3)
         self.assertTrue(all("fallback" in x["method"] for x in c))
         self.assertTrue(all(0<=x["start"]<x["end"]<=90 for x in c))
+    def test_audio_energy_targets_speechless_event(self):
+        with tempfile.TemporaryDirectory() as d:
+            wav=Path(d)/"audio.wav"
+            rng=np.random.default_rng(73)
+            samples=np.zeros(90*16000,dtype="<i2")
+            samples[52*16000:59*16000]=rng.integers(-18000,18000,size=7*16000,dtype=np.int16)
+            with wave.open(str(wav),"wb") as out:
+                out.setnchannels(1); out.setsampwidth(2); out.setframerate(16000)
+                out.writeframes(samples.tobytes())
+            profile=pipeline.audio_profile(wav)
+            self.assertTrue(profile)
+            result=choose_windows([],90,15,1,profile=profile)[0]
+            self.assertLess(result["start"],59)
+            self.assertGreater(result["end"],52)
+            self.assertIn("Audio energy",result["method"])
+    def test_flat_audio_does_not_create_fake_events(self):
+        with tempfile.TemporaryDirectory() as d:
+            wav=Path(d)/"audio.wav"
+            with wave.open(str(wav),"wb") as out:
+                out.setnchannels(1); out.setsampwidth(2); out.setframerate(16000)
+                out.writeframes(bytes(16000*2*4))
+            self.assertEqual(pipeline.audio_profile(wav),[])
+    def test_semantic_failure_has_honest_fallback(self):
+        seg=[{"start":3,"end":7,"text":"Testing the mic, starting soon"},{"start":42,"end":46,"text":"No way! What just happened? Let's go!"}]
+        def unavailable(_): raise RuntimeError("offline model")
+        with self.assertLogs("backend.pipeline",level="WARNING"):
+            result=choose_windows(seg,80,15,1,unavailable)[0]
+        self.assertIn("No way",result["transcript"])
+        self.assertIn("AI model unavailable",result["method"])
+    def test_multiple_highlights_never_overlap(self):
+        seg=[{"start":i,"end":i+2,"text":"No way! What just happened?"} for i in range(0,120,6)]
+        clips=choose_windows(seg,120,15,5,lambda texts:[.2]*len(texts))
+        self.assertGreater(len(clips),1)
+        chronological=sorted(clips,key=lambda c:c["start"])
+        self.assertTrue(all(a["end"]<=b["start"]+.002 for a,b in zip(chronological,chronological[1:])))
+    def test_transcript_uses_only_words_in_window(self):
+        segments=[{"start":0,"end":12,"text":"Before surprise after","words":[{"start":0,"end":2,"text":"Before"},{"start":6,"end":7,"text":"surprise"},{"start":10,"end":11,"text":"after"}]}]
+        self.assertEqual(pipeline.window_text(segments,5,8),"surprise")
     def test_rank(self):
         seg=[{"start":10,"end":12,"text":"ordinary"},{"start":45,"end":50,"text":"big surprise"}]
         c=choose_windows(seg,80,15,1,lambda texts:[1 if "surprise" in t else 0 for t in texts])
