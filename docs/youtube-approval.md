@@ -6,7 +6,7 @@ Prepared December 30, 2026. This is a request for guidance and express permissio
 
 - Application: ClipGenius, independent developer (confirm legal/business status with operator).
 - Website: https://esclips.net (public demo; private beta processes locally).
-- Contact: sotoedgar137@gmail.com.
+- Contact: madrid92324@gmail.com.
 - Google Cloud project ID: clipgenius-519401.
 - Google Cloud project number: 362053248728.
 - YouTube Data API v3 enabled; OAuth branding configured. No YouTube token collection, API video ingestion or publishing is implemented.
@@ -31,7 +31,7 @@ Google Cloud project: clipgenius-519401 (362053248728).
 Website: https://esclips.net
 Privacy policy: https://esclips.net/privacy.html
 Terms: https://esclips.net/terms.html
-Contact: sotoedgar137@gmail.com
+Contact: madrid92324@gmail.com
 
 Thank you for your guidance.
 
